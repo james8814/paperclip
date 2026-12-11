@@ -1,3 +1,4 @@
+import { setTimeout as waitForDatabase } from "node:timers/promises";
 import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
 import { notifyChatEndpointConfiguration } from "../../services/chat-channels/configuration-work-notifications.js";
 import { conflict } from "../../errors.js";
@@ -688,26 +689,31 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
         inArray(chatSdkState.endpointId, ids), eq(chatSdkState.stateKey, "paperclip:github-webhook-recovery:v1")));
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
-      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+      const seedScanAt = Math.min(...(await Promise.all([first.checkpoint(), second.checkpoint()]))
+        .map(({ value }) => Date.parse(String((value as Record<string, unknown>).nextScanAt))));
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       try {
         await first.service.registerGitHubWebhookRecoveryWork(coordinator, () => true).ready;
-        first.requests.length = 0;
-        second.requests.length = 0;
         const initial = await windows();
         expect(initial).toHaveLength(5);
         expect(new Set(initial.map(row => row.companyId)).size).toBe(2);
-        first.requests.length = 0;
-        second.requests.length = 0;
-        const maxAdvanceMs = 30_000;
-        let advancedMs = 0;
-        await vi.waitFor(async () => {
-          if (advancedMs < maxAdvanceMs) {
-            const step = Math.min(250, maxAdvanceMs - advancedMs);
-            await vi.advanceTimersByTimeAsync(step);
-            advancedMs += step;
+        const settleBy = performance.now() + 10_000;
+        for (let count = initial.length; count < ids.length;) {
+          expect(performance.now()).toBeLessThan(settleBy);
+          const wakeAt = coordinator.nextWakeAt();
+          const now = Date.now();
+          if (wakeAt === null) throw new Error("Missing GitHub recovery batch deadline");
+          expect(wakeAt).toBeLessThan(seedScanAt);
+          await vi.advanceTimersByTimeAsync(Math.max(1, wakeAt - now));
+          while (coordinator.nextWakeAt() === null && performance.now() < settleBy) {
+            await waitForDatabase(10);
           }
-          expect(await windows()).toHaveLength(106);
-        }, { timeout: 10_000 });
+          expect(coordinator.nextWakeAt()).not.toBeNull();
+          const settled = (await windows()).length;
+          if (settled === count) continue;
+          expect(settled).toBe(Math.min(count + 5, ids.length));
+          count = settled;
+        }
         expect(first.requests).toEqual([]); expect(second.requests).toEqual([]); expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
     });
